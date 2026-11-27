@@ -36,9 +36,13 @@ CODE_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py"]
 TEST_FILE = "test_model_pipeline.py"
 
 
-def run_command(args):
-    """Run a Python tool (python -m <tool> ...) and fail if it reports problems."""
-    command = [sys.executable, "-m", *args]
+def run_command(args, python_tool=True):
+    """Run a command, show its output, and fail if it reports problems.
+
+    Python tools (pip, black, pytest...) run as 'python -m <tool>' so the venv's
+    version is used; other programs (git) run directly.
+    """
+    command = [sys.executable, "-m", *args] if python_tool else list(args)
     print("Running:", " ".join(args))
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     print(result.stdout + result.stderr)
@@ -47,6 +51,12 @@ def run_command(args):
 
 
 # ---------------------------------------------------------------- TASKS
+@task(name="fetch-project", retries=2, retry_delay_seconds=10)
+def fetch_project_task():
+    """0) Get the latest version of the project from the remote Git repo."""
+    run_command(["git", "pull", "--ff-only"], python_tool=False)
+
+
 @task(name="install-dependencies", retries=2, retry_delay_seconds=10)
 def install_dependencies_task(requirements="requirements.txt"):
     """1) Install the packages listed in requirements.txt."""
@@ -138,7 +148,8 @@ def code_flow():
 
 @flow(name="all", log_prints=True)
 def all_flow():
-    """Full pipeline: install -> code checks -> data -> train -> evaluate -> predict."""
+    """Full pipeline: fetch, install, code checks, data, train, evaluate, predict."""
+    fetch_project_task()
     install_dependencies_task()
     format_code_task()
     check_quality_task()
