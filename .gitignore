@@ -1,0 +1,9 @@
+# Python virtual environment (rebuilt from requirements.txt)
+venv/
+
+# Python / tool caches
+__pycache__/
+.pytest_cache/
+
+# Trained model (re-created by the pipeline)
+*.joblib
