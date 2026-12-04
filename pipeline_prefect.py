@@ -9,12 +9,15 @@ Usage:
     python pipeline_prefect.py --flow install
     python pipeline_prefect.py --flow code
     python pipeline_prefect.py --flow predict
+    python pipeline_prefect.py --flow api
 """
 
 import argparse
 import subprocess
 import sys
+import time
 
+import httpx
 from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
 
@@ -32,8 +35,10 @@ from main import (
 DATA_PATH = "Churn_Modelling.csv"
 MODEL_PATH = "classifier.joblib"
 # Only our own files are checked (not venv/, which would take ages)
-CODE_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py"]
+CODE_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py", "app.py"]
 TEST_FILE = "test_model_pipeline.py"
+API_PORT = 8000
+API_URL = f"http://127.0.0.1:{API_PORT}"
 
 
 def run_command(args, python_tool=True):
@@ -130,6 +135,34 @@ def predict_task(model, customer=None):
     return label
 
 
+def api_is_up():
+    """Return True if the API answers on its home route."""
+    try:
+        return httpx.get(f"{API_URL}/", timeout=2).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+@task(name="start-api")
+def start_api_task():
+    """8) Start the FastAPI REST API in the background with uvicorn."""
+    if api_is_up():
+        print(f"API already running: {API_URL}/docs")
+        return
+    command = [sys.executable, "-m", "uvicorn", "app:app", "--port", str(API_PORT)]
+    with open("api.log", "w", encoding="utf-8") as log_file:
+        subprocess.Popen(
+            command, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    for _ in range(30):  # wait up to 30 s for the API to answer
+        if api_is_up():
+            print(f"API running: {API_URL}/docs  (logs in api.log)")
+            print('To stop it: pkill -f "uvicorn app:app"')
+            return
+        time.sleep(1)
+    raise RuntimeError("The API did not start, see api.log")
+
+
 # ---------------------------------------------------------------- FLOWS
 @flow(name="install", log_prints=True)
 def install_flow():
@@ -185,6 +218,12 @@ def predict_flow():
     return predict_task(model)
 
 
+@flow(name="api", log_prints=True)
+def api_flow():
+    """Start the REST API that serves predictions (FastAPI + uvicorn)."""
+    start_api_task()
+
+
 FLOWS = {
     "all": all_flow,
     "train": train_flow,
@@ -193,6 +232,7 @@ FLOWS = {
     "install": install_flow,
     "code": code_flow,
     "predict": predict_flow,
+    "api": api_flow,
 }
 
 
