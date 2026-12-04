@@ -1,0 +1,10 @@
+# Everything not needed inside the image (keeps it small and clean)
+venv/
+.git/
+__pycache__/
+.pytest_cache/
+*.log
+*.ipynb
+*.csv
+mlruns/
+mlartifacts/

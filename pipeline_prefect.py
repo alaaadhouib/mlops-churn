@@ -10,6 +10,7 @@ Usage:
     python pipeline_prefect.py --flow code
     python pipeline_prefect.py --flow predict
     python pipeline_prefect.py --flow api
+    python pipeline_prefect.py --flow cd
 """
 
 import argparse
@@ -39,6 +40,11 @@ CODE_FILES = ["model_pipeline.py", "main.py", "pipeline_prefect.py", "app.py"]
 TEST_FILE = "test_model_pipeline.py"
 API_PORT = 8000
 API_URL = f"http://127.0.0.1:{API_PORT}"
+# Docker image (name required by the workshop) and Docker Hub repository
+IMAGE_NAME = "ala_dhouib_4das17_mlops"
+DOCKERHUB_USER = "aladhouib"
+DOCKERHUB_IMAGE = f"{DOCKERHUB_USER}/{IMAGE_NAME}:latest"
+CONTAINER_NAME = "churn-api"
 
 
 def run_command(args, python_tool=True):
@@ -163,6 +169,54 @@ def start_api_task():
     raise RuntimeError("The API did not start, see api.log")
 
 
+@task(name="docker-build")
+def docker_build_task():
+    """9) Build the API Docker image from the Dockerfile."""
+    run_command(["docker", "build", "-t", IMAGE_NAME, "."], python_tool=False)
+
+
+@task(name="docker-push", retries=2, retry_delay_seconds=30)
+def docker_push_task():
+    """10) Tag the image with the Docker Hub name and push it."""
+    run_command(["docker", "tag", IMAGE_NAME, DOCKERHUB_IMAGE], python_tool=False)
+    run_command(["docker", "push", DOCKERHUB_IMAGE], python_tool=False)
+
+
+@task(name="docker-run")
+def docker_run_task():
+    """11) (Re)start the API container and check that it answers."""
+    # Remove the old container if there is one (no error if there is none)
+    run_command(["docker", "rm", "-f", CONTAINER_NAME], python_tool=False)
+    for _ in range(5):  # give the old container a moment to free the port
+        if not api_is_up():
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError(
+            f"Port {API_PORT} is already used (local API?). "
+            'Stop it first: pkill -f "uvicorn app:app"'
+        )
+    run_command(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            CONTAINER_NAME,
+            "-p",
+            f"{API_PORT}:8000",
+            IMAGE_NAME,
+        ],
+        python_tool=False,
+    )
+    for _ in range(30):  # wait up to 30 s for the API in the container
+        if api_is_up():
+            print(f"Container '{CONTAINER_NAME}' running: {API_URL}/docs")
+            return
+        time.sleep(1)
+    raise RuntimeError(f"Container did not answer, see: docker logs {CONTAINER_NAME}")
+
+
 # ---------------------------------------------------------------- FLOWS
 @flow(name="install", log_prints=True)
 def install_flow():
@@ -224,6 +278,14 @@ def api_flow():
     start_api_task()
 
 
+@flow(name="cd", log_prints=True)
+def cd_flow():
+    """Continuous deployment: build the image -> push it -> run the container."""
+    docker_build_task()
+    docker_push_task()
+    docker_run_task()
+
+
 FLOWS = {
     "all": all_flow,
     "train": train_flow,
@@ -233,6 +295,7 @@ FLOWS = {
     "code": code_flow,
     "predict": predict_flow,
     "api": api_flow,
+    "cd": cd_flow,
 }
 
 
