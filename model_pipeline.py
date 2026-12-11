@@ -149,3 +149,72 @@ def predict(model, customer):
     row["Gender"] = row["Gender"].map(GENDER_MAP)
     row = row[list(model.feature_names_in_)]
     return int(model.predict(row)[0])
+
+
+# ---------------------------------------------------------------- MLflow
+MLFLOW_TRACKING_URI = "sqlite:///mlflow.db"
+MLFLOW_EXPERIMENT = "churn-prediction"
+REGISTERED_MODEL_NAME = "churn-random-forest"
+
+
+def setup_mlflow(tracking_uri=MLFLOW_TRACKING_URI, experiment=MLFLOW_EXPERIMENT):
+    """Configure MLflow: where to store the runs and which experiment to use.
+
+    Args:
+        tracking_uri (str): storage backend (here a local SQLite database).
+        experiment (str): name of the experiment (created if it does not exist).
+    """
+    import mlflow  # imported here so the API and its Docker image don't need it
+
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment(experiment)
+
+
+def log_run_to_mlflow(model, X_test, results, tracking_uri=MLFLOW_TRACKING_URI):
+    """Record one training run in MLflow.
+
+    Logs the hyperparameters, the test metrics, two artifacts (classification
+    report and confusion matrix) and the model, registered in the Model Registry.
+
+    Args:
+        model: the trained model.
+        X_test (DataFrame): test features (a few rows are saved as an example).
+        results (dict): output of evaluate_model().
+        tracking_uri (str): MLflow storage backend.
+
+    Returns:
+        str: the id of the MLflow run.
+    """
+    import tempfile
+
+    import mlflow
+    import mlflow.sklearn
+
+    setup_mlflow(tracking_uri)
+    run_name = f"random-forest-{model.n_estimators}-trees"
+    with mlflow.start_run(run_name=run_name) as run:
+        # 1) Hyperparameters
+        mlflow.log_params(model.get_params())
+        # 2) Metrics on the test set
+        metric_names = ("accuracy", "precision", "recall", "f1")
+        mlflow.log_metrics({name: results[name] for name in metric_names})
+        # 3) Artifacts: classification report (file) and confusion matrix
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            report_path = os.path.join(tmp_dir, "classification_report.txt")
+            with open(report_path, "w", encoding="utf-8") as report_file:
+                report_file.write(results["report"])
+            mlflow.log_artifact(report_path)
+        matrix = results["confusion_matrix"].tolist()
+        mlflow.log_dict({"confusion_matrix": matrix}, "confusion_matrix.json")
+        # 4) The model itself, as a new version in the Model Registry.
+        # MLflow saves it in the safe "skops" format, which asks us to trust
+        # the tree structure of the Random Forest: we trained it, so we do.
+        mlflow.sklearn.log_model(
+            model,
+            name="model",
+            input_example=X_test.head(3),
+            registered_model_name=REGISTERED_MODEL_NAME,
+            skops_trusted_types=["sklearn.tree._tree.Tree"],
+        )
+    print(f"MLflow run '{run_name}' logged (id: {run.info.run_id})")
+    return run.info.run_id

@@ -3,7 +3,7 @@ pipeline_prefect.py
 Prefect orchestration of the customer churn pipeline.
 
 Usage:
-    python pipeline_prefect.py --flow all
+    python pipeline_prefect.py --flow all  [--n-estimators 200]
     python pipeline_prefect.py --flow train        (or: --flow entrainement)
     python pipeline_prefect.py --flow evaluate
     python pipeline_prefect.py --flow install
@@ -11,6 +11,7 @@ Usage:
     python pipeline_prefect.py --flow predict
     python pipeline_prefect.py --flow api
     python pipeline_prefect.py --flow cd
+    python pipeline_prefect.py --flow mlflow
 """
 
 import argparse
@@ -32,6 +33,7 @@ from main import (
     save_model,
     train_model,
 )
+from model_pipeline import MLFLOW_TRACKING_URI, log_run_to_mlflow
 
 DATA_PATH = "Churn_Modelling.csv"
 MODEL_PATH = "classifier.joblib"
@@ -45,6 +47,8 @@ IMAGE_NAME = "ala_dhouib_4das17_mlops"
 DOCKERHUB_USER = "aladhouib"
 DOCKERHUB_IMAGE = f"{DOCKERHUB_USER}/{IMAGE_NAME}:latest"
 CONTAINER_NAME = "churn-api"
+MLFLOW_PORT = 5000
+MLFLOW_URL = f"http://127.0.0.1:{MLFLOW_PORT}"
 
 
 def run_command(args, python_tool=True):
@@ -109,9 +113,9 @@ def prepare_data_task(data_path=DATA_PATH):
 
 
 @task(name="train-model", cache_policy=NO_CACHE)
-def train_model_task(X_train, y_train):
+def train_model_task(X_train, y_train, n_estimators=100):
     """3) Train the Random Forest."""
-    return train_model(X_train, y_train)
+    return train_model(X_train, y_train, n_estimators=n_estimators)
 
 
 @task(name="save-model", cache_policy=NO_CACHE)
@@ -132,6 +136,14 @@ def evaluate_model_task(model, X_test, y_test):
     return evaluate_model(model, X_test, y_test)
 
 
+@task(name="log-mlflow", cache_policy=NO_CACHE)
+def log_mlflow_task(model, X_test, results):
+    """Record the run in MLflow: hyperparameters, metrics, artifacts, model."""
+    run_id = log_run_to_mlflow(model, X_test, results)
+    print(f"See it in the MLflow UI: {MLFLOW_URL}")
+    return run_id
+
+
 @task(name="predict", cache_policy=NO_CACHE)
 def predict_task(model, customer=None):
     """7) Predict whether one customer will leave (sample customer by default)."""
@@ -141,12 +153,17 @@ def predict_task(model, customer=None):
     return label
 
 
-def api_is_up():
-    """Return True if the API answers on its home route."""
+def is_up(url):
+    """Return True if a web service answers on this URL."""
     try:
-        return httpx.get(f"{API_URL}/", timeout=2).status_code == 200
+        return httpx.get(url, timeout=2).status_code == 200
     except httpx.HTTPError:
         return False
+
+
+def api_is_up():
+    """Return True if the API answers on its home route."""
+    return is_up(f"{API_URL}/")
 
 
 @task(name="start-api")
@@ -167,6 +184,35 @@ def start_api_task():
             return
         time.sleep(1)
     raise RuntimeError("The API did not start, see api.log")
+
+
+@task(name="start-mlflow-ui")
+def start_mlflow_ui_task():
+    """Start the MLflow web interface in the background (port 5000)."""
+    if is_up(f"{MLFLOW_URL}/health"):
+        print(f"MLflow UI already running: {MLFLOW_URL}")
+        return
+    command = [
+        sys.executable,
+        "-m",
+        "mlflow",
+        "ui",
+        "--backend-store-uri",
+        MLFLOW_TRACKING_URI,
+        "--port",
+        str(MLFLOW_PORT),
+    ]
+    with open("mlflow_ui.log", "w", encoding="utf-8") as log_file:
+        subprocess.Popen(
+            command, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    for _ in range(60):  # wait up to 60 s for the UI to answer
+        if is_up(f"{MLFLOW_URL}/health"):
+            print(f"MLflow UI running: {MLFLOW_URL}  (logs in mlflow_ui.log)")
+            print('To stop it: pkill -f "mlflow ui"')
+            return
+        time.sleep(1)
+    raise RuntimeError("The MLflow UI did not start, see mlflow_ui.log")
 
 
 @task(name="docker-build")
@@ -234,8 +280,8 @@ def code_flow():
 
 
 @flow(name="all", log_prints=True)
-def all_flow():
-    """Full pipeline: fetch, install, code checks, data, train, evaluate, predict."""
+def all_flow(n_estimators=100):
+    """Full pipeline: fetch, install, checks, data, train, evaluate, MLflow, predict."""
     fetch_project_task()
     install_dependencies_task()
     format_code_task()
@@ -243,17 +289,18 @@ def all_flow():
     check_security_task()
     run_tests_task()
     X_train, X_test, y_train, y_test = prepare_data_task()
-    model = train_model_task(X_train, y_train)
+    model = train_model_task(X_train, y_train, n_estimators)
     save_model_task(model)
-    evaluate_model_task(model, X_test, y_test)
+    results = evaluate_model_task(model, X_test, y_test)
+    log_mlflow_task(model, X_test, results)
     predict_task(model)
 
 
 @flow(name="train", log_prints=True)
-def train_flow():
+def train_flow(n_estimators=100):
     """Prepare the data and train the model (saved so 'evaluate' can load it)."""
     X_train, _, y_train, _ = prepare_data_task()
-    model = train_model_task(X_train, y_train)
+    model = train_model_task(X_train, y_train, n_estimators)
     save_model_task(model)
 
 
@@ -286,6 +333,12 @@ def cd_flow():
     docker_run_task()
 
 
+@flow(name="mlflow", log_prints=True)
+def mlflow_flow():
+    """Start the MLflow web interface to explore the logged runs."""
+    start_mlflow_ui_task()
+
+
 FLOWS = {
     "all": all_flow,
     "train": train_flow,
@@ -296,6 +349,7 @@ FLOWS = {
     "predict": predict_flow,
     "api": api_flow,
     "cd": cd_flow,
+    "mlflow": mlflow_flow,
 }
 
 
@@ -306,5 +360,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--flow", required=True, choices=FLOWS.keys(), help="flow to run"
     )
+    parser.add_argument(
+        "--n-estimators", type=int, default=100, help="trees (all/train flows)"
+    )
     args = parser.parse_args()
-    FLOWS[args.flow]()
+    if args.flow in ("all", "train", "entrainement"):
+        FLOWS[args.flow](n_estimators=args.n_estimators)
+    else:
+        FLOWS[args.flow]()

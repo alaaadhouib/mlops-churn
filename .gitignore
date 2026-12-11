@@ -8,3 +8,6 @@ __pycache__/
 # Trained model (re-created by the pipeline)
 *.joblib
 *.log
+mlflow.db
+mlruns/
+mlartifacts/
