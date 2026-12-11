@@ -5,8 +5,12 @@ REST API exposing the churn prediction model with FastAPI.
 Start it with:
     uvicorn app:app --reload --host 0.0.0.0 --port 8000
 Interactive documentation: http://127.0.0.1:8000/docs
+
+The model comes from the MLflow Model Registry when the environment variable
+MLFLOW_MODEL_URI is set (Docker Compose), otherwise from classifier.joblib.
 """
 
+import os
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
@@ -15,6 +19,7 @@ from pydantic import BaseModel, Field
 from model_pipeline import load_model, predict
 
 MODEL_PATH = "classifier.joblib"
+MLFLOW_MODEL_URI = os.environ.get("MLFLOW_MODEL_URI")  # models:/<name>/latest
 
 app = FastAPI(
     title="Customer Churn Prediction API",
@@ -22,11 +27,23 @@ app = FastAPI(
     version="1.0",
 )
 
+
+def load_serving_model():
+    """Load the model to serve: from MLflow if configured, else the local file."""
+    if MLFLOW_MODEL_URI:
+        import mlflow.sklearn  # only needed when the model comes from MLflow
+
+        loaded = mlflow.sklearn.load_model(MLFLOW_MODEL_URI)
+        print(f"Model loaded from MLflow: {MLFLOW_MODEL_URI}")
+        return loaded
+    return load_model(MODEL_PATH)
+
+
 # Load the trained model once, when the API starts (not at every request)
 try:
-    model = load_model(MODEL_PATH)
-except FileNotFoundError as error:
-    print(f"WARNING: {error}")
+    model = load_serving_model()
+except Exception as error:  # missing file, MLflow unreachable, no model yet...
+    print(f"WARNING: model not loaded: {error}")
     model = None  # /predict will answer with a clear error message
 
 
@@ -66,7 +83,11 @@ class CustomerFeatures(BaseModel):
 @app.get("/")
 def home():
     """Check that the API is running and whether the model is loaded."""
-    return {"message": "Churn prediction API", "model_loaded": model is not None}
+    return {
+        "message": "Churn prediction API",
+        "model_loaded": model is not None,
+        "model_source": MLFLOW_MODEL_URI or MODEL_PATH,
+    }
 
 
 @app.post("/predict")
@@ -85,7 +106,7 @@ def predict_churn(customer: CustomerFeatures):
     if model is None:
         raise HTTPException(
             status_code=503,
-            detail=f"Model not loaded: '{MODEL_PATH}' not found, train it first.",
+            detail="Model not loaded: train a model first (see the API logs).",
         )
     try:
         label = predict(model, customer.model_dump())

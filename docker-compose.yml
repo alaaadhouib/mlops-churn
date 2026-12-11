@@ -1,0 +1,57 @@
+# 3 containers that work together on one private network:
+#   mlflow -> tracking server + Model Registry  (http://localhost:5000)
+#   model  -> trains the model and registers it in mlflow, then stops
+#   api    -> loads the latest registered model from mlflow (http://localhost:8000)
+# Inside the network, containers reach each other by service name (http://mlflow:5000)
+
+services:
+  mlflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    image: ala_dhouib_4das17_mlops_mlflow
+    container_name: churn-mlflow
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-data:/mlflow   # runs, metrics and models survive restarts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  model:
+    build:
+      context: .
+      dockerfile: Dockerfile.train
+    image: ala_dhouib_4das17_mlops_model
+    container_name: churn-model
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      N_ESTIMATORS: "100"
+    volumes:
+      - ./Churn_Modelling.csv:/app/Churn_Modelling.csv:ro
+    depends_on:
+      mlflow:
+        condition: service_healthy   # wait until the MLflow server answers
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ala_dhouib_4das17_mlops
+    container_name: churn-api
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_MODEL_URI: models:/churn-random-forest/latest
+    ports:
+      - "8000:8000"
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      model:
+        condition: service_completed_successfully   # a model must exist first
+
+volumes:
+  mlflow-data:
